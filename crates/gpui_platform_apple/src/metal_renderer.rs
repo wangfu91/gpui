@@ -65,7 +65,8 @@ pub struct InstanceBufferPool {
 impl Default for InstanceBufferPool {
     fn default() -> Self {
         Self {
-            buffer_size: 2 * 1024 * 1024,
+            // Grow on demand when a scene needs more instance data.
+            buffer_size: 64 * 1024,
             buffers: Vec::new(),
         }
     }
@@ -127,7 +128,7 @@ pub struct MetalRenderer {
     opaque: bool,
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
-    command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    command_queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -389,7 +390,7 @@ impl MetalRenderer {
             is_unified_memory,
             opaque,
             shows_native_views: false,
-            command_queue,
+            command_queue: Some(command_queue),
             path_tiles_pipeline_state,
             shadows_pipeline_state,
             quads_pipeline_state,
@@ -447,6 +448,16 @@ impl MetalRenderer {
         if let Some(layer) = &self.layer {
             layer.setOpaque(self.opaque && !self.shows_native_views);
         }
+    }
+
+    /// Release the submission queue only after all frames that use it finish.
+    /// The drawable, scene resources and pipeline states survive until the next draw.
+    pub fn release_idle_queue(&mut self) -> bool {
+        if self.sprite_atlas.has_in_flight_frames() {
+            return false;
+        }
+        self.command_queue.take();
+        true
     }
 
     pub fn destroy(&self) {
@@ -706,7 +717,13 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        let command_queue = self.command_queue.clone();
+        if self.command_queue.is_none() {
+            self.command_queue = self.device.newCommandQueue();
+        }
+        let command_queue = self
+            .command_queue
+            .as_ref()
+            .context("creating command queue")?;
         let command_buffer = command_queue
             .commandBuffer()
             .context("creating command buffer")?;
@@ -1773,6 +1790,33 @@ mod tests {
 
         assert_eq!(renderer.take_gpu_stats()?.frame_times.len(), 3);
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn idle_queue_waits_for_frames_and_recreates_on_draw() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = renderer.sprite_atlas.begin_frame();
+        assert!(!renderer.release_idle_queue());
+        drop(frame);
+        assert!(renderer.release_idle_queue());
+        assert!(renderer.command_queue.is_none());
+
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(8.), ScaledPixels(8.)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::red().into(),
+            ..Default::default()
+        });
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, size(DevicePixels(8), DevicePixels(8)))?;
+        assert_eq!(image.get_pixel(4, 4).0, [255, 0, 0, 255]);
+        assert!(renderer.command_queue.is_some());
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
-    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
+    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_in_view,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     main_thread_marker, ns_string, renderer,
 };
@@ -674,6 +674,8 @@ struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
+    release_idle_gpu: bool,
+    gpu_idle_deadline: Option<std::time::Instant>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -989,11 +991,13 @@ impl MacWindowState {
         )
     }
 
+    fn render_view(&self) -> &NSView {
+        // SAFETY: The window owns this NSView for the lifetime of its state.
+        unsafe { self.native_view.cast::<NSView>().as_ref() }
+    }
+
     fn content_size(&self) -> Size<Pixels> {
-        let NSSize { width, height } = self
-            .native_window()
-            .contentView()
-            .map_or_default(|view| view.frame().size);
+        let NSSize { width, height } = self.render_view().bounds().size;
         size(px(width as f32), px(height as f32))
     }
 
@@ -1197,6 +1201,8 @@ impl MacWindow {
                     cursor_visible,
                     frame_source,
                     renderer,
+                    release_idle_gpu: false,
+                    gpu_idle_deadline: None,
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
@@ -1784,12 +1790,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        let position = self
-            .0
-            .lock()
-            .native_window()
-            .mouseLocationOutsideOfEventStream();
-        convert_mouse_position(position, self.content_size().height)
+        let state = self.0.lock();
+        let position = state.native_window().mouseLocationOutsideOfEventStream();
+        let local = state.render_view().convertPoint_fromView(position, None);
+        convert_mouse_position(local, state.content_size().height)
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -2257,6 +2261,10 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
     }
 
+    fn release_gpu_resources_when_idle(&mut self) {
+        self.0.lock().release_idle_gpu = true;
+    }
+
     fn draw(&self, scene: &gpui::Scene) {
         if let Some(view_link) = &self.2 {
             view_link.did_present();
@@ -2266,6 +2274,9 @@ impl PlatformWindow for MacWindow {
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
         this.renderer.draw(scene);
+        if this.release_idle_gpu {
+            schedule_gpu_release(&self.0, &mut this);
+        }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
     }
@@ -2991,7 +3002,9 @@ extern "C" fn handle_key_event(
     let mut lock = window_state.as_ref().lock();
 
     let window_height = lock.content_size().height;
-    let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
+    let event = unsafe {
+        platform_input_in_view(native_event, Some(window_height), Some(lock.render_view()))
+    };
 
     let Some(event) = event else {
         return Bool::NO;
@@ -3155,7 +3168,9 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     if lock.native_views.is_delivering_press_kept_by_gpui() {
         return;
     }
-    let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
+    let event = unsafe {
+        platform_input_in_view(native_event, Some(window_height), Some(lock.render_view()))
+    };
 
     if let Some(mut event) = event {
         // AppKit unhides the cursor on the next mouse movement; mirror that here.
@@ -3310,6 +3325,41 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             window_state.lock().event_callback = Some(callback);
         }
     }
+}
+
+/// Keep a single timer per active burst. Never hold the window alive between draws.
+fn schedule_gpu_release(window: &Rc<Mutex<MacWindowState>>, state: &mut MacWindowState) {
+    const IDLE: Duration = Duration::from_millis(400);
+    let deadline = std::time::Instant::now() + IDLE;
+    if state.gpu_idle_deadline.replace(deadline).is_some() {
+        return;
+    }
+    let window = Rc::downgrade(window);
+    let background = state.background_executor.clone();
+    state
+        .foreground_executor
+        .spawn(async move {
+            let mut delay = IDLE;
+            loop {
+                background.timer(delay).await;
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let mut state = window.lock();
+                let Some(deadline) = state.gpu_idle_deadline else {
+                    return;
+                };
+                delay = deadline.saturating_duration_since(std::time::Instant::now());
+                if delay.is_zero() {
+                    if state.renderer.release_idle_queue() {
+                        state.gpu_idle_deadline = None;
+                        return;
+                    }
+                    delay = IDLE;
+                }
+            }
+        })
+        .detach();
 }
 
 fn visibility(state: &MacWindowState) -> WindowVisibility {

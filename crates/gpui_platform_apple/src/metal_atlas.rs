@@ -67,6 +67,10 @@ impl MetalAtlas {
         }
     }
 
+    pub(crate) fn has_in_flight_frames(&self) -> bool {
+        !self.state.lock().backend.in_flight_frames.is_empty()
+    }
+
     pub(crate) fn begin_frame(self: &Arc<Self>) -> MetalAtlasFrameGuard {
         let frame = {
             let mut lock = self.state.lock();
@@ -296,13 +300,31 @@ impl MetalAtlasTextures {
         dedicated: bool,
         is_image: bool,
     ) -> Result<&mut MetalAtlasTexture> {
+        let textures = match kind {
+            AtlasTextureKind::Monochrome => &self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &self.polychrome_textures,
+            AtlasTextureKind::Subpixel => unreachable!(),
+        };
         let size = if dedicated {
             min_size.min(&MAX_ATLAS_SIZE)
+        } else if min_size.width.0 <= 256
+            && min_size.height.0 <= 256
+            && !textures
+                .textures
+                .iter()
+                .flatten()
+                .any(|texture| !texture.dedicated && texture.is_image == is_image)
+        {
+            // Use a compact first page for windows with only a few glyphs or icons.
+            Size {
+                width: DevicePixels(256),
+                height: DevicePixels(256),
+            }
         } else {
             DEFAULT_ATLAS_SIZE
         };
         let texture_descriptor = MTLTextureDescriptor::new();
-        // SAFETY: Both dimensions are clamped to the existing 1024..=16384 atlas size limits.
+        // SAFETY: Both dimensions are positive and bounded by MAX_ATLAS_SIZE.
         unsafe {
             texture_descriptor.setWidth(size.width.0 as usize);
             texture_descriptor.setHeight(size.height.0 as usize);
@@ -592,10 +614,8 @@ mod tests {
     fn test_remove_deallocates_tile_space_for_reuse() {
         let atlas = create_atlas();
 
-        let small = Size {
-            width: DevicePixels(64),
-            height: DevicePixels(64),
-        };
+        // Start a standard-size page so the two medium tiles share the keeper's page.
+        let keeper_size = size(DevicePixels(300), DevicePixels(64));
         let medium = Size {
             width: DevicePixels(500),
             height: DevicePixels(500),
@@ -606,7 +626,7 @@ mod tests {
         let medium_key_b = make_image_key(3, 0);
         let medium_key_c = make_image_key(4, 0);
 
-        let keeper_tile = insert_tile(&atlas, keeper_key, small);
+        let keeper_tile = insert_tile(&atlas, keeper_key, keeper_size);
         let tile_a = insert_tile(&atlas, medium_key_a.clone(), medium);
         let tile_b = insert_tile(&atlas, medium_key_b, medium);
         assert_eq!(keeper_tile.texture_id, tile_a.texture_id);
@@ -730,6 +750,17 @@ mod tests {
     }
 
     #[test]
+    fn compact_first_page_grows_to_standard_pages() {
+        let atlas = create_atlas();
+        let tile_size = size(DevicePixels(200), DevicePixels(200));
+        for (key, expected) in [(1, 256), (2, 1024)] {
+            let tile = insert_tile(&atlas, make_image_key(key, 0), tile_size);
+            let texture = atlas.metal_texture(tile.texture_id).unwrap();
+            assert_eq!((texture.width(), texture.height()), (expected, expected));
+        }
+    }
+
+    #[test]
     fn test_oversized_tiles_use_dedicated_exact_size_textures() {
         let atlas = create_atlas();
 
@@ -762,10 +793,11 @@ mod tests {
     fn test_in_flight_packed_tile_deallocation_waits_for_frame_completion() {
         let atlas = create_shared_atlas();
 
-        let small = size(DevicePixels(64), DevicePixels(64));
+        // Start a standard-size page so the two medium tiles share the keeper's page.
+        let keeper_size = size(DevicePixels(300), DevicePixels(64));
         let medium = size(DevicePixels(500), DevicePixels(500));
 
-        let keeper_tile = insert_tile(&atlas, make_image_key(1, 0), small);
+        let keeper_tile = insert_tile(&atlas, make_image_key(1, 0), keeper_size);
         let key_a = make_image_key(2, 0);
         let tile_a = insert_tile(&atlas, key_a.clone(), medium);
         let tile_b = insert_tile(&atlas, make_image_key(3, 0), medium);
@@ -790,10 +822,11 @@ mod tests {
     fn test_cancelled_frame_does_not_retire_earlier_in_flight_frame() {
         let atlas = create_shared_atlas();
 
-        let small = size(DevicePixels(64), DevicePixels(64));
+        // Start a standard-size page so the two medium tiles share the keeper's page.
+        let keeper_size = size(DevicePixels(300), DevicePixels(64));
         let medium = size(DevicePixels(500), DevicePixels(500));
 
-        let keeper_tile = insert_tile(&atlas, make_image_key(1, 0), small);
+        let keeper_tile = insert_tile(&atlas, make_image_key(1, 0), keeper_size);
         let key_a = make_image_key(2, 0);
         let tile_a = insert_tile(&atlas, key_a.clone(), medium);
         let tile_b = insert_tile(&atlas, make_image_key(3, 0), medium);

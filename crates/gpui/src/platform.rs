@@ -1407,6 +1407,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn tab_bar_visible(&self) -> bool {
         false
     }
+    fn release_gpu_resources_when_idle(&mut self) {}
+
     fn set_edited(&mut self, _edited: bool) {}
     fn set_document_path(&self, _path: Option<&std::path::Path>) {}
     fn can_preview_files(&self) -> bool {
