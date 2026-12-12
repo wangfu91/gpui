@@ -1814,7 +1814,8 @@ mod tests {
             ..Default::default()
         });
         scene.finish();
-        let image = renderer.render_scene_to_image(&scene, size(DevicePixels(8), DevicePixels(8)))?;
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(8), DevicePixels(8)))?;
         assert_eq!(image.get_pixel(4, 4).0, [255, 0, 0, 255]);
         assert!(renderer.command_queue.is_some());
         Ok(())

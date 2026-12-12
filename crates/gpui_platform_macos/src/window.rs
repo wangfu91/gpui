@@ -1,6 +1,6 @@
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
-    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_in_view,
+    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     main_thread_marker, ns_string, renderer,
 };
@@ -991,13 +991,11 @@ impl MacWindowState {
         )
     }
 
-    fn render_view(&self) -> &NSView {
-        // SAFETY: The window owns this NSView for the lifetime of its state.
-        unsafe { self.native_view.cast::<NSView>().as_ref() }
-    }
-
     fn content_size(&self) -> Size<Pixels> {
-        let NSSize { width, height } = self.render_view().bounds().size;
+        let NSSize { width, height } = self
+            .native_window()
+            .contentView()
+            .map_or_default(|view| view.frame().size);
         size(px(width as f32), px(height as f32))
     }
 
@@ -1790,10 +1788,12 @@ impl PlatformWindow for MacWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        let state = self.0.lock();
-        let position = state.native_window().mouseLocationOutsideOfEventStream();
-        let local = state.render_view().convertPoint_fromView(position, None);
-        convert_mouse_position(local, state.content_size().height)
+        let position = self
+            .0
+            .lock()
+            .native_window()
+            .mouseLocationOutsideOfEventStream();
+        convert_mouse_position(position, self.content_size().height)
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -3002,9 +3002,7 @@ extern "C" fn handle_key_event(
     let mut lock = window_state.as_ref().lock();
 
     let window_height = lock.content_size().height;
-    let event = unsafe {
-        platform_input_in_view(native_event, Some(window_height), Some(lock.render_view()))
-    };
+    let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
 
     let Some(event) = event else {
         return Bool::NO;
@@ -3168,9 +3166,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     if lock.native_views.is_delivering_press_kept_by_gpui() {
         return;
     }
-    let event = unsafe {
-        platform_input_in_view(native_event, Some(window_height), Some(lock.render_view()))
-    };
+    let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
 
     if let Some(mut event) = event {
         // AppKit unhides the cursor on the next mouse movement; mirror that here.
