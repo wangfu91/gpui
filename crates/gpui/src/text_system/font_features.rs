@@ -90,21 +90,39 @@ impl FromStr for FontFeatureTag {
 
 /// The OpenType features that can be configured for a given font.
 #[derive(Clone, Eq, PartialEq, Hash)]
-pub struct FontFeatures(Arc<[(FontFeatureTag, u32)]>);
+pub struct FontFeatures {
+    entries: Arc<[(FontFeatureTag, u32)]>,
+}
+
+/// Supports the tuple constructor used by gpui-component 1.0.0.
+/// Invalid tags are skipped, as in deserialization.
+#[allow(non_snake_case)]
+#[doc(hidden)]
+pub fn FontFeatures(features: Arc<Vec<(String, u32)>>) -> FontFeatures {
+    FontFeatures::new(
+        features
+            .iter()
+            .filter_map(|(tag, value)| tag.parse().ok().map(|tag| (tag, *value))),
+    )
+}
 
 impl Default for FontFeatures {
     /// Shares one empty list, since a default `TextStyle` is built many times per frame.
     fn default() -> Self {
         static EMPTY: std::sync::LazyLock<Arc<[(FontFeatureTag, u32)]>> =
             std::sync::LazyLock::new(|| Arc::new([]));
-        Self(EMPTY.clone())
+        Self {
+            entries: EMPTY.clone(),
+        }
     }
 }
 
 impl FontFeatures {
     /// Sets each feature to its value, such as 0 to disable it and 1 to enable it.
     pub fn new(features: impl IntoIterator<Item = (FontFeatureTag, u32)>) -> Self {
-        Self(features.into_iter().collect())
+        Self {
+            entries: features.into_iter().collect(),
+        }
     }
 
     /// Disables `calt`.
@@ -115,14 +133,14 @@ impl FontFeatures {
     /// Get the tag name list of the font OpenType features
     /// only enabled or disabled features are returned
     pub fn tag_value_list(&self) -> &[(FontFeatureTag, u32)] {
-        &self.0
+        &self.entries
     }
 
     /// Returns whether the `calt` feature is enabled.
     ///
     /// Returns `None` if the feature is not present.
     pub fn is_calt_enabled(&self) -> Option<bool> {
-        self.0
+        self.entries
             .iter()
             .find(|(feature, _)| *feature == FontFeatureTag::CALT)
             .map(|(_, value)| *value == 1)
@@ -243,6 +261,12 @@ impl JsonSchema for FontFeatures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_constructor_preserves_tabular_numbers_and_skips_invalid_tags() {
+        let features = crate::FontFeatures(Arc::new(vec![("tnum".into(), 1), ("bad".into(), 0)]));
+        assert_eq!(features.tag_value_list(), [(FontFeatureTag(*b"tnum"), 1)]);
+    }
 
     #[test]
     fn feature_tags_are_four_ascii_letters_or_digits() {
